@@ -200,3 +200,72 @@ fn prone_get_up_rises_with_feet_planted_and_no_folded_knees() {
         "feet were folded above shins/knees during upper rise: {feet_below_knees_frames}/{upper_rise_frames}"
     );
 }
+
+#[test]
+fn excessive_lean_outside_support_triggers_fall() {
+    let mut world = ArsaWorld::new();
+    let id = world.spawn_ragdoll(Vec3::new(0.0, 0.02, 0.0));
+
+    for _ in 0..30 {
+        world.step(1.0 / 60.0);
+    }
+
+    let chest_idx = world.ragdolls[id].body_indices[BoneId::Chest as usize];
+    let chest_pos = world.bodies[chest_idx].position;
+    world
+        .apply_shove(
+            chest_pos + Vec3::new(0.0, 0.0, -2.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            420.0,
+        )
+        .expect("shove should hit the chest");
+
+    let mut saw_fall_or_downed = false;
+    for _ in 0..180 {
+        world.step(1.0 / 60.0);
+        let rag = &world.ragdolls[id];
+        if matches!(
+            rag.balance.state,
+            BehaviorState::Falling | BehaviorState::Downed
+        ) {
+            saw_fall_or_downed = true;
+            break;
+        }
+        let com = rag.balance.com_pos;
+        let lf = world.bodies[rag.body_indices[BoneId::LeftFoot as usize]].position;
+        let rf = world.bodies[rag.body_indices[BoneId::RightFoot as usize]].position;
+        let c_xz = Vec3::new(com.x, 0.0, com.z);
+        let l_xz = Vec3::new(lf.x, 0.0, lf.z);
+        let r_xz = Vec3::new(rf.x, 0.0, rf.z);
+        let dist = match (
+            rag.balance.left_foot_grounded,
+            rag.balance.right_foot_grounded,
+        ) {
+            (true, true) => {
+                let seg = r_xz - l_xz;
+                let len_sq = seg.length_squared();
+                let closest = if len_sq > 1e-6 {
+                    l_xz + seg * ((c_xz - l_xz).dot(seg) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    l_xz
+                };
+                (c_xz - closest).length()
+            }
+            (true, false) => (c_xz - l_xz).length(),
+            (false, true) => (c_xz - r_xz).length(),
+            (false, false) => 0.0,
+        };
+        let lean_tan = dist / com.y.max(0.25);
+        assert!(
+            lean_tan <= 0.68,
+            "ragdoll stayed in {:?} with unrealistic lean_tan={lean_tan:.3} (dist={dist:.3}, com_y={:.3})",
+            rag.balance.state,
+            com.y
+        );
+    }
+
+    assert!(
+        saw_fall_or_downed,
+        "ragdoll never transitioned to Falling/Downed after strong shove"
+    );
+}

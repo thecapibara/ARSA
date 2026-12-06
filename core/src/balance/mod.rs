@@ -309,6 +309,15 @@ pub fn update_ragdoll_balance(
     let com_vel_xz = Vec3::new(com_vel.x, 0.0, com_vel.z);
     let com_speed_xz = com_vel_xz.length();
     let cp_offset = Vec3::new(cp_xz.x - mid_feet_xz.x, 0.0, cp_xz.z - mid_feet_xz.z).length();
+    let com_support_dist = support_polygon_dist_xz(com_pos, lf_pos, rf_pos, foot_contacts);
+    let com_rel_h = (com_pos.y - foot_ground_y).max(0.25 * s_h);
+    let body_lean_tan = com_support_dist / com_rel_h;
+    let walking_intent = raw_desired.length() > 0.08 && !is_electrocuted;
+    let max_lean_tan = if walking_intent || ragdoll.balance.step_active {
+        0.68 // ~34 deg during active step or walk
+    } else {
+        0.48 // ~26 deg static lean outside support polygon
+    };
     let on_ice = grounded_count > 0 && floor_friction < 0.25 && foot_ground_y < 0.05;
     let treading_water = water_level.is_some_and(|wl| pelvis_pos.y < wl)
         && !is_electrocuted
@@ -346,9 +355,15 @@ pub fn update_ragdoll_balance(
                 dt,
             )
         }
-    } else if pelvis_rel_y < 0.56 * ragdoll.standing_pelvis_y
-        || chest_up_dot < 0.45
-        || up_dot < 0.35
+    } else if (!walking_intent
+        && (pelvis_rel_y < 0.58 * ragdoll.standing_pelvis_y
+            || chest_up_dot < 0.60
+            || up_dot < 0.50
+            || (grounded_count > 0 && body_lean_tan > max_lean_tan)))
+        || (walking_intent
+            && (pelvis_rel_y < 0.56 * ragdoll.standing_pelvis_y
+                || chest_up_dot < 0.45
+                || up_dot < 0.35))
     {
         ragdoll.balance.fallen_time += dt;
         if pelvis_rel_y < 0.40 * ragdoll.standing_pelvis_y && com_vel.length() < 0.6 {
@@ -1064,11 +1079,17 @@ pub fn update_ragdoll_balance(
                     let height_err = target_y - pelvis_pos.y;
                     let pelvis_vy = bodies[pelvis_idx].linear_velocity.y;
                     let grav_ff = if locomotion_active { 0.72 } else { 0.36 };
+                    let support_lean_fade = if locomotion_active {
+                        1.0
+                    } else {
+                        1.0 - ((body_lean_tan - 0.25) / 0.30).clamp(0.0, 1.0)
+                    };
                     let fy_raw = (total_mass * gravity_mag * grav_ff
                         + height_err * (total_mass * 28.0)
                         - pelvis_vy * (total_mass * 4.5))
                         * strength_scale
-                        * height_fade;
+                        * height_fade
+                        * support_lean_fade;
                     let fy = fy_raw.clamp(0.0, total_mass * gravity_mag * 1.12);
                     // Spread the support over the torso instead of routing a total-mass
                     // force through the 11 kg pelvis (which hoisted the hips ~7x harder
@@ -1730,4 +1751,56 @@ pub(super) fn apply_pitched_upright_pd(
     let impulse = dir * (tau_mag * dt);
     let dw = body.inv_inertia_world_mul(impulse);
     body.angular_velocity += dw;
+}
+
+/// Horizontal XZ distance from `com_pos` to the closest point in the active foot support
+/// polygon (segment between both feet when doubly grounded, single foot when singly grounded,
+/// or midpoint when airborne).
+fn support_polygon_dist_xz(
+    com_pos: Vec3,
+    lf_pos: Vec3,
+    rf_pos: Vec3,
+    foot_contacts: (bool, bool),
+) -> f32 {
+    let c = Vec3::new(com_pos.x, 0.0, com_pos.z);
+    let l = Vec3::new(lf_pos.x, 0.0, lf_pos.z);
+    let r = Vec3::new(rf_pos.x, 0.0, rf_pos.z);
+    match foot_contacts {
+        (true, true) => {
+            let seg = r - l;
+            let len_sq = seg.length_squared();
+            let closest = if len_sq > 1e-6 {
+                l + seg * ((c - l).dot(seg) / len_sq).clamp(0.0, 1.0)
+            } else {
+                l
+            };
+            (c - closest).length()
+        }
+        (true, false) => (c - l).length(),
+        (false, true) => (c - r).length(),
+        (false, false) => (c - 0.5 * (l + r)).length(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn support_polygon_dist_xz_measures_segment_and_single_foot() {
+        let lf = Vec3::new(-0.15, 0.0, 0.0);
+        let rf = Vec3::new(0.15, 0.0, 0.0);
+
+        // Between feet -> zero distance when doubly grounded
+        let d_mid = support_polygon_dist_xz(Vec3::new(0.05, 1.0, 0.0), lf, rf, (true, true));
+        assert!(d_mid < 1e-5);
+
+        // Forward outside segment -> distance along Z
+        let d_fwd = support_polygon_dist_xz(Vec3::new(0.0, 1.0, 0.40), lf, rf, (true, true));
+        assert!((d_fwd - 0.40).abs() < 1e-5);
+
+        // Single foot grounded -> distance to that foot only
+        let d_left = support_polygon_dist_xz(Vec3::new(0.15, 1.0, 0.0), lf, rf, (true, false));
+        assert!((d_left - 0.30).abs() < 1e-5);
+    }
 }
