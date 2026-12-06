@@ -465,6 +465,19 @@ pub fn update_ragdoll_balance(
     };
     ragdoll.balance.state = next_state;
 
+    // The neck/head PD gains are deliberately low so the head can flop when unconscious.
+    // Feed-forward gravity compensation keeps the chin up while the character is active,
+    // without stiffening the yaw axis (which destabilised the idle stance).
+    if matches!(
+        next_state,
+        BehaviorState::Balanced
+            | BehaviorState::Stumbling
+            | BehaviorState::Falling
+            | BehaviorState::Recovering
+    ) {
+        apply_head_gravity_compensation(ragdoll, bodies, joints, gravity_mag, dt);
+    }
+
     if matches!(next_state, BehaviorState::Falling | BehaviorState::Downed) {
         ragdoll.balance.gait_phase = 0.0;
     }
@@ -1291,7 +1304,7 @@ pub fn update_ragdoll_balance(
                         1.0
                     };
                     let foot_grip = (-45.0 * grip_scale * dt).exp();
-                    let yaw_damp = (-80.0 * grip_scale * dt).exp();
+                    let yaw_damp = (-95.0 * grip_scale * dt).exp();
                     if foot_contacts.0 {
                         let lf = &mut bodies[ragdoll.body_indices[BoneId::LeftFoot as usize]];
                         let v_xz = Vec3::new(lf.linear_velocity.x, 0.0, lf.linear_velocity.z);
@@ -1527,6 +1540,54 @@ fn is_supported_bone(bone_id: Option<u8>) -> bool {
         bone_id.and_then(BoneId::from_u8),
         Some(BoneId::Pelvis | BoneId::Chest)
     )
+}
+
+/// Feed-forward gravity compensation for the neck/head chain. The vestibular PD gains are
+/// intentionally soft (so the head can flop when unconscious), which otherwise lets the chin
+/// sag onto the chest in idle. This applies the gravity torque the springs would have to carry.
+fn apply_head_gravity_compensation(
+    ragdoll: &RagdollInstance,
+    bodies: &mut [RigidBody],
+    joints: &[Joint],
+    gravity_mag: f32,
+    dt: f32,
+) {
+    let g = Vec3::new(0.0, -gravity_mag, 0.0);
+    let head_idx = ragdoll.body_indices[BoneId::Head as usize];
+    let neck_idx = ragdoll.body_indices[BoneId::Neck as usize];
+
+    let neck_j = &joints[ragdoll.joint_indices[JointId::Neck as usize]];
+    let neck_anchor = bodies[neck_j.parent].world_point(neck_j.anchor_parent);
+    let mut tau_neck = -((bodies[neck_idx].position - neck_anchor)
+        .cross(bodies[neck_idx].mass * g)
+        + (bodies[head_idx].position - neck_anchor).cross(bodies[head_idx].mass * g));
+    // Gravity torque is horizontal; dropping any Y term avoids injecting yaw into the stance.
+    tau_neck.y = 0.0;
+
+    let head_j = &joints[ragdoll.joint_indices[JointId::Head as usize]];
+    let head_anchor = bodies[head_j.parent].world_point(head_j.anchor_parent);
+    let mut tau_head =
+        -(bodies[head_idx].position - head_anchor).cross(bodies[head_idx].mass * g);
+    tau_head.y = 0.0;
+
+    add_angular_impulse_pair(bodies, neck_j.parent, neck_j.child, tau_neck * (0.5 * dt));
+    add_angular_impulse_pair(bodies, head_j.parent, head_j.child, tau_head * (0.5 * dt));
+}
+
+#[inline]
+fn add_angular_impulse_pair(
+    bodies: &mut [RigidBody],
+    parent: usize,
+    child: usize,
+    impulse: Vec3,
+) {
+    if impulse.length_squared() < 1e-12 {
+        return;
+    }
+    let dw_child = bodies[child].inv_inertia_world_mul(impulse);
+    bodies[child].angular_velocity += dw_child;
+    let dw_parent = bodies[parent].inv_inertia_world_mul(-impulse);
+    bodies[parent].angular_velocity += dw_parent;
 }
 
 fn assign_nominal_gains(
