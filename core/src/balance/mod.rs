@@ -67,6 +67,9 @@ pub struct BalanceState {
     pub recovery_stage_time: f32,
     pub recovery_lead_left: bool,
     pub recovery_start_poses: [Quat; 16],
+    pub recovery_foot_l: Vec3,
+    pub recovery_foot_r: Vec3,
+    pub recovery_foot_captured: bool,
     pub step_active: bool,
     pub swing_left: bool,
     pub step_phase: f32,
@@ -100,6 +103,9 @@ impl Default for BalanceState {
             recovery_stage_time: 0.0,
             recovery_lead_left: true,
             recovery_start_poses: [Quat::IDENTITY; 16],
+            recovery_foot_l: Vec3::ZERO,
+            recovery_foot_r: Vec3::ZERO,
+            recovery_foot_captured: false,
             step_active: false,
             swing_left: false,
             step_phase: 0.0,
@@ -303,6 +309,15 @@ pub fn update_ragdoll_balance(
     let com_vel_xz = Vec3::new(com_vel.x, 0.0, com_vel.z);
     let com_speed_xz = com_vel_xz.length();
     let cp_offset = Vec3::new(cp_xz.x - mid_feet_xz.x, 0.0, cp_xz.z - mid_feet_xz.z).length();
+    let com_support_dist = support_polygon_dist_xz(com_pos, lf_pos, rf_pos, foot_contacts);
+    let com_rel_h = (com_pos.y - foot_ground_y).max(0.25 * s_h);
+    let body_lean_tan = com_support_dist / com_rel_h;
+    let walking_intent = raw_desired.length() > 0.08 && !is_electrocuted;
+    let max_lean_tan = if walking_intent || ragdoll.balance.step_active {
+        0.68 // ~34 deg during active step or walk
+    } else {
+        0.48 // ~26 deg static lean outside support polygon
+    };
     let on_ice = grounded_count > 0 && floor_friction < 0.25 && foot_ground_y < 0.05;
     let treading_water = water_level.is_some_and(|wl| pelvis_pos.y < wl)
         && !is_electrocuted
@@ -326,6 +341,7 @@ pub fn update_ragdoll_balance(
             ragdoll.balance.recovery_stage = RecoveryStage::RollOrPrep;
             ragdoll.balance.recovery_stage_time = 0.0;
             ragdoll.balance.downed_still_time = 0.0;
+            ragdoll.balance.recovery_foot_captured = false;
             BehaviorState::Falling
         } else {
             recovery::advance_recovery_stage(
@@ -339,9 +355,15 @@ pub fn update_ragdoll_balance(
                 dt,
             )
         }
-    } else if pelvis_rel_y < 0.56 * ragdoll.standing_pelvis_y
-        || chest_up_dot < 0.45
-        || up_dot < 0.35
+    } else if (!walking_intent
+        && (pelvis_rel_y < 0.58 * ragdoll.standing_pelvis_y
+            || chest_up_dot < 0.60
+            || up_dot < 0.50
+            || (grounded_count > 0 && body_lean_tan > max_lean_tan)))
+        || (walking_intent
+            && (pelvis_rel_y < 0.56 * ragdoll.standing_pelvis_y
+                || chest_up_dot < 0.45
+                || up_dot < 0.35))
     {
         ragdoll.balance.fallen_time += dt;
         if pelvis_rel_y < 0.40 * ragdoll.standing_pelvis_y && com_vel.length() < 0.6 {
@@ -378,6 +400,7 @@ pub fn update_ragdoll_balance(
                 ragdoll.balance.recovery_stage_time = 0.0;
                 ragdoll.balance.recovery_phase = 0.0;
                 ragdoll.balance.recovery_prone = chest_fwd_y < 0.0;
+                ragdoll.balance.recovery_foot_captured = false;
                 BehaviorState::Recovering
             } else {
                 BehaviorState::Downed
@@ -464,6 +487,19 @@ pub fn update_ragdoll_balance(
         }
     };
     ragdoll.balance.state = next_state;
+
+    // The neck/head PD gains are deliberately low so the head can flop when unconscious.
+    // Feed-forward gravity compensation keeps the chin up while the character is active,
+    // without stiffening the yaw axis (which destabilised the idle stance).
+    if matches!(
+        next_state,
+        BehaviorState::Balanced
+            | BehaviorState::Stumbling
+            | BehaviorState::Falling
+            | BehaviorState::Recovering
+    ) {
+        apply_head_gravity_compensation(ragdoll, bodies, joints, gravity_mag, dt);
+    }
 
     if matches!(next_state, BehaviorState::Falling | BehaviorState::Downed) {
         ragdoll.balance.gait_phase = 0.0;
@@ -1041,15 +1077,30 @@ pub fn update_ragdoll_balance(
                         + (if locomotion_active { 0.98 } else { 0.96 } - 0.10 * quake_crouch)
                             * ragdoll.standing_pelvis_y;
                     let height_err = target_y - pelvis_pos.y;
-                    let pelvis = &mut bodies[pelvis_idx];
+                    let pelvis_vy = bodies[pelvis_idx].linear_velocity.y;
                     let grav_ff = if locomotion_active { 0.72 } else { 0.36 };
+                    let support_lean_fade = if locomotion_active {
+                        1.0
+                    } else {
+                        1.0 - ((body_lean_tan - 0.25) / 0.30).clamp(0.0, 1.0)
+                    };
                     let fy_raw = (total_mass * gravity_mag * grav_ff
                         + height_err * (total_mass * 28.0)
-                        - pelvis.linear_velocity.y * (total_mass * 4.5))
+                        - pelvis_vy * (total_mass * 4.5))
                         * strength_scale
-                        * height_fade;
+                        * height_fade
+                        * support_lean_fade;
                     let fy = fy_raw.clamp(0.0, total_mass * gravity_mag * 1.12);
-                    pelvis.linear_velocity.y += (fy * dt) * pelvis.inv_mass;
+                    // Spread the support over the torso instead of routing a total-mass
+                    // force through the 11 kg pelvis (which hoisted the hips ~7x harder
+                    // than the rest of the skeleton).
+                    apply_body_support_accel(
+                        ragdoll,
+                        bodies,
+                        ragdoll_bone_mass,
+                        fy / total_mass,
+                        dt,
+                    );
                 }
 
                 // Horizontal ankle-strategy restoring force toward true ankle support polygon
@@ -1282,7 +1333,7 @@ pub fn update_ragdoll_balance(
                         1.0
                     };
                     let foot_grip = (-45.0 * grip_scale * dt).exp();
-                    let yaw_damp = (-65.0 * grip_scale * dt).exp();
+                    let yaw_damp = (-95.0 * grip_scale * dt).exp();
                     if foot_contacts.0 {
                         let lf = &mut bodies[ragdoll.body_indices[BoneId::LeftFoot as usize]];
                         let v_xz = Vec3::new(lf.linear_velocity.x, 0.0, lf.linear_velocity.z);
@@ -1400,6 +1451,46 @@ pub fn update_ragdoll_balance(
         }
         BehaviorState::Recovering => {
             ragdoll.balance.step_active = false;
+            if !ragdoll.balance.recovery_foot_captured
+                && ragdoll.balance.recovery_phase > 0.40
+                && (pelvis_rel_y > 0.28 * ragdoll.standing_pelvis_y
+                    || ragdoll.balance.recovery_phase > 0.52)
+            {
+                // The IK solves for the ankle (the end of the leg chain), so bias target height
+                // slightly below rest ankle height so PD motors press the foot firmly into contact.
+                let ankle_y = foot_ground_y + 0.025 * s_h;
+                // Plant the feet under their hips (with a slight lead/trail stagger along
+                // horizontal facing) rather than where they happened to lie.
+                let chest_fwd_xz = {
+                    let v = bodies[chest_idx].orientation * Vec3::Z;
+                    Vec3::new(v.x, 0.0, v.z)
+                };
+                let pelvis_fwd_xz = {
+                    let v = bodies[pelvis_idx].orientation * Vec3::Z;
+                    Vec3::new(v.x, 0.0, v.z)
+                };
+                let fwd_xz = if chest_fwd_xz.length_squared() > 0.12 {
+                    chest_fwd_xz.normalize()
+                } else if pelvis_fwd_xz.length_squared() > 0.12 {
+                    pelvis_fwd_xz.normalize()
+                } else {
+                    Vec3::ZERO
+                };
+                let (l_off, r_off) = if ragdoll.balance.recovery_lead_left {
+                    (0.16 * s_h * fwd_xz, -0.04 * s_h * fwd_xz)
+                } else {
+                    (-0.04 * s_h * fwd_xz, 0.16 * s_h * fwd_xz)
+                };
+                let lh = &joints[ragdoll.joint_indices[JointId::LeftHip as usize]];
+                let rh = &joints[ragdoll.joint_indices[JointId::RightHip as usize]];
+                let lh_world = bodies[lh.parent].world_point(lh.anchor_parent);
+                let rh_world = bodies[rh.parent].world_point(rh.anchor_parent);
+                ragdoll.balance.recovery_foot_l =
+                    Vec3::new(lh_world.x + l_off.x, ankle_y, lh_world.z + l_off.z);
+                ragdoll.balance.recovery_foot_r =
+                    Vec3::new(rh_world.x + r_off.x, ankle_y, rh_world.z + r_off.z);
+                ragdoll.balance.recovery_foot_captured = true;
+            }
             recovery::update_recovering_pose(
                 ragdoll,
                 bodies,
@@ -1415,6 +1506,8 @@ pub fn update_ragdoll_balance(
                 damp_scale,
                 com_pos,
                 com_vel_xz,
+                ragdoll.balance.recovery_foot_l,
+                ragdoll.balance.recovery_foot_r,
                 dt,
             );
         }
@@ -1476,6 +1569,96 @@ pub(super) fn set_target(
     let j_idx = ragdoll.joint_indices[joint_id as usize];
     let j = &mut joints[j_idx];
     j.motor_target = (j.frame_parent.conjugate() * target * j.frame_child).normalize();
+}
+
+/// Adds a vertical support acceleration to the pelvis and chest, scaled so the whole-body CoM
+/// receives `accel_y`. Keeping the support off the limbs and feet leaves the feet as the loaded
+/// ground-contact anchor, and splitting it across the two heaviest torso bones stops the hips
+/// from being yanked ahead of the rest of the skeleton.
+fn apply_body_support_accel(
+    ragdoll: &RagdollInstance,
+    bodies: &mut [RigidBody],
+    body_mass: f32,
+    accel_y: f32,
+    dt: f32,
+) {
+    if accel_y <= 0.0 || body_mass <= 1e-6 {
+        return;
+    }
+    let mut supported_mass = 0.0;
+    for &idx in &ragdoll.body_indices {
+        let b = &bodies[idx];
+        if is_supported_bone(b.bone_id) && b.inv_mass > 0.0 && !b.is_sleeping {
+            supported_mass += b.mass;
+        }
+    }
+    if supported_mass <= 1e-6 {
+        return;
+    }
+    let dv = accel_y * (body_mass / supported_mass) * dt;
+    for &idx in &ragdoll.body_indices {
+        let b = &mut bodies[idx];
+        if b.inv_mass == 0.0 || b.is_sleeping || !is_supported_bone(b.bone_id) {
+            continue;
+        }
+        b.linear_velocity.y += dv;
+    }
+}
+
+#[inline]
+fn is_supported_bone(bone_id: Option<u8>) -> bool {
+    matches!(
+        bone_id.and_then(BoneId::from_u8),
+        Some(BoneId::Pelvis | BoneId::Chest)
+    )
+}
+
+/// Feed-forward gravity compensation for the neck/head chain. The vestibular PD gains are
+/// intentionally soft (so the head can flop when unconscious), which otherwise lets the chin
+/// sag onto the chest in idle. This applies the gravity torque the springs would have to carry.
+fn apply_head_gravity_compensation(
+    ragdoll: &RagdollInstance,
+    bodies: &mut [RigidBody],
+    joints: &[Joint],
+    gravity_mag: f32,
+    dt: f32,
+) {
+    let g = Vec3::new(0.0, -gravity_mag, 0.0);
+    let head_idx = ragdoll.body_indices[BoneId::Head as usize];
+    let neck_idx = ragdoll.body_indices[BoneId::Neck as usize];
+
+    let neck_j = &joints[ragdoll.joint_indices[JointId::Neck as usize]];
+    let neck_anchor = bodies[neck_j.parent].world_point(neck_j.anchor_parent);
+    let mut tau_neck = -((bodies[neck_idx].position - neck_anchor)
+        .cross(bodies[neck_idx].mass * g)
+        + (bodies[head_idx].position - neck_anchor).cross(bodies[head_idx].mass * g));
+    // Gravity torque is horizontal; dropping any Y term avoids injecting yaw into the stance.
+    tau_neck.y = 0.0;
+
+    let head_j = &joints[ragdoll.joint_indices[JointId::Head as usize]];
+    let head_anchor = bodies[head_j.parent].world_point(head_j.anchor_parent);
+    let mut tau_head =
+        -(bodies[head_idx].position - head_anchor).cross(bodies[head_idx].mass * g);
+    tau_head.y = 0.0;
+
+    add_angular_impulse_pair(bodies, neck_j.parent, neck_j.child, tau_neck * (0.5 * dt));
+    add_angular_impulse_pair(bodies, head_j.parent, head_j.child, tau_head * (0.5 * dt));
+}
+
+#[inline]
+fn add_angular_impulse_pair(
+    bodies: &mut [RigidBody],
+    parent: usize,
+    child: usize,
+    impulse: Vec3,
+) {
+    if impulse.length_squared() < 1e-12 {
+        return;
+    }
+    let dw_child = bodies[child].inv_inertia_world_mul(impulse);
+    bodies[child].angular_velocity += dw_child;
+    let dw_parent = bodies[parent].inv_inertia_world_mul(-impulse);
+    bodies[parent].angular_velocity += dw_parent;
 }
 
 fn assign_nominal_gains(
@@ -1568,4 +1751,56 @@ pub(super) fn apply_pitched_upright_pd(
     let impulse = dir * (tau_mag * dt);
     let dw = body.inv_inertia_world_mul(impulse);
     body.angular_velocity += dw;
+}
+
+/// Horizontal XZ distance from `com_pos` to the closest point in the active foot support
+/// polygon (segment between both feet when doubly grounded, single foot when singly grounded,
+/// or midpoint when airborne).
+fn support_polygon_dist_xz(
+    com_pos: Vec3,
+    lf_pos: Vec3,
+    rf_pos: Vec3,
+    foot_contacts: (bool, bool),
+) -> f32 {
+    let c = Vec3::new(com_pos.x, 0.0, com_pos.z);
+    let l = Vec3::new(lf_pos.x, 0.0, lf_pos.z);
+    let r = Vec3::new(rf_pos.x, 0.0, rf_pos.z);
+    match foot_contacts {
+        (true, true) => {
+            let seg = r - l;
+            let len_sq = seg.length_squared();
+            let closest = if len_sq > 1e-6 {
+                l + seg * ((c - l).dot(seg) / len_sq).clamp(0.0, 1.0)
+            } else {
+                l
+            };
+            (c - closest).length()
+        }
+        (true, false) => (c - l).length(),
+        (false, true) => (c - r).length(),
+        (false, false) => (c - 0.5 * (l + r)).length(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn support_polygon_dist_xz_measures_segment_and_single_foot() {
+        let lf = Vec3::new(-0.15, 0.0, 0.0);
+        let rf = Vec3::new(0.15, 0.0, 0.0);
+
+        // Between feet -> zero distance when doubly grounded
+        let d_mid = support_polygon_dist_xz(Vec3::new(0.05, 1.0, 0.0), lf, rf, (true, true));
+        assert!(d_mid < 1e-5);
+
+        // Forward outside segment -> distance along Z
+        let d_fwd = support_polygon_dist_xz(Vec3::new(0.0, 1.0, 0.40), lf, rf, (true, true));
+        assert!((d_fwd - 0.40).abs() < 1e-5);
+
+        // Single foot grounded -> distance to that foot only
+        let d_left = support_polygon_dist_xz(Vec3::new(0.15, 1.0, 0.0), lf, rf, (true, false));
+        assert!((d_left - 0.30).abs() < 1e-5);
+    }
 }
