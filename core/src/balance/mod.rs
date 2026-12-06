@@ -1041,15 +1041,24 @@ pub fn update_ragdoll_balance(
                         + (if locomotion_active { 0.98 } else { 0.96 } - 0.10 * quake_crouch)
                             * ragdoll.standing_pelvis_y;
                     let height_err = target_y - pelvis_pos.y;
-                    let pelvis = &mut bodies[pelvis_idx];
+                    let pelvis_vy = bodies[pelvis_idx].linear_velocity.y;
                     let grav_ff = if locomotion_active { 0.72 } else { 0.36 };
                     let fy_raw = (total_mass * gravity_mag * grav_ff
                         + height_err * (total_mass * 28.0)
-                        - pelvis.linear_velocity.y * (total_mass * 4.5))
+                        - pelvis_vy * (total_mass * 4.5))
                         * strength_scale
                         * height_fade;
                     let fy = fy_raw.clamp(0.0, total_mass * gravity_mag * 1.12);
-                    pelvis.linear_velocity.y += (fy * dt) * pelvis.inv_mass;
+                    // Spread the support over the torso instead of routing a total-mass
+                    // force through the 11 kg pelvis (which hoisted the hips ~7x harder
+                    // than the rest of the skeleton).
+                    apply_body_support_accel(
+                        ragdoll,
+                        bodies,
+                        ragdoll_bone_mass,
+                        fy / total_mass,
+                        dt,
+                    );
                 }
 
                 // Horizontal ankle-strategy restoring force toward true ankle support polygon
@@ -1282,7 +1291,7 @@ pub fn update_ragdoll_balance(
                         1.0
                     };
                     let foot_grip = (-45.0 * grip_scale * dt).exp();
-                    let yaw_damp = (-65.0 * grip_scale * dt).exp();
+                    let yaw_damp = (-80.0 * grip_scale * dt).exp();
                     if foot_contacts.0 {
                         let lf = &mut bodies[ragdoll.body_indices[BoneId::LeftFoot as usize]];
                         let v_xz = Vec3::new(lf.linear_velocity.x, 0.0, lf.linear_velocity.z);
@@ -1476,6 +1485,48 @@ pub(super) fn set_target(
     let j_idx = ragdoll.joint_indices[joint_id as usize];
     let j = &mut joints[j_idx];
     j.motor_target = (j.frame_parent.conjugate() * target * j.frame_child).normalize();
+}
+
+/// Adds a vertical support acceleration to the pelvis and chest, scaled so the whole-body CoM
+/// receives `accel_y`. Keeping the support off the limbs and feet leaves the feet as the loaded
+/// ground-contact anchor, and splitting it across the two heaviest torso bones stops the hips
+/// from being yanked ahead of the rest of the skeleton.
+fn apply_body_support_accel(
+    ragdoll: &RagdollInstance,
+    bodies: &mut [RigidBody],
+    body_mass: f32,
+    accel_y: f32,
+    dt: f32,
+) {
+    if accel_y <= 0.0 || body_mass <= 1e-6 {
+        return;
+    }
+    let mut supported_mass = 0.0;
+    for &idx in &ragdoll.body_indices {
+        let b = &bodies[idx];
+        if is_supported_bone(b.bone_id) && b.inv_mass > 0.0 && !b.is_sleeping {
+            supported_mass += b.mass;
+        }
+    }
+    if supported_mass <= 1e-6 {
+        return;
+    }
+    let dv = accel_y * (body_mass / supported_mass) * dt;
+    for &idx in &ragdoll.body_indices {
+        let b = &mut bodies[idx];
+        if b.inv_mass == 0.0 || b.is_sleeping || !is_supported_bone(b.bone_id) {
+            continue;
+        }
+        b.linear_velocity.y += dv;
+    }
+}
+
+#[inline]
+fn is_supported_bone(bone_id: Option<u8>) -> bool {
+    matches!(
+        bone_id.and_then(BoneId::from_u8),
+        Some(BoneId::Pelvis | BoneId::Chest)
+    )
 }
 
 fn assign_nominal_gains(

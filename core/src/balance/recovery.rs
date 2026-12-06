@@ -668,10 +668,12 @@ pub(super) fn update_recovering_pose(
         );
     }
 
-    // Slow, heavy, CoM-gated pelvis lift (velocity capped at 0.42 m/s, zero lift while lift_weight == 0)
+    // Slow, heavy, CoM-gated lift (velocity capped at 0.42 m/s, zero lift while lift_weight == 0).
+    // The force is spread over the torso chain so the hips do not lead the rest of the body.
     let target_y = rec_ground_y + sampled.pelvis_height_frac * ragdoll.standing_pelvis_y;
     apply_recovery_lift(
-        &mut bodies[pelvis_idx],
+        bodies,
+        ragdoll,
         target_y,
         sampled.lift_weight,
         total_mass,
@@ -876,8 +878,10 @@ fn apply_horizontal_com_shift(
     pelvis.linear_velocity += f_horiz * (dt * pelvis.inv_mass);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_recovery_lift(
-    pelvis: &mut RigidBody,
+    bodies: &mut [RigidBody],
+    ragdoll: &RagdollInstance,
     target_y: f32,
     lift_weight: f32,
     total_mass: f32,
@@ -885,18 +889,42 @@ fn apply_recovery_lift(
     rec_strength: f32,
     dt: f32,
 ) {
+    let pelvis_idx = ragdoll.body_indices[BoneId::Pelvis as usize];
     let lift_scale = lift_weight.clamp(0.0, 1.0);
-    if pelvis.inv_mass == 0.0 || lift_scale <= 1e-4 || pelvis.linear_velocity.y >= 0.42 {
+    if bodies[pelvis_idx].inv_mass == 0.0
+        || lift_scale <= 1e-4
+        || bodies[pelvis_idx].linear_velocity.y >= 0.42
+    {
         return;
     }
-    let height_err = target_y - pelvis.position.y;
+    let height_err = target_y - bodies[pelvis_idx].position.y;
     let eff_strength = 0.60 + 0.40 * rec_strength;
     let ramp = smoothstep(lift_scale / 0.18);
     let fy_raw = (total_mass * gravity_mag * 0.85 + height_err * (total_mass * 38.0)
-        - pelvis.linear_velocity.y * (total_mass * 6.0))
+        - bodies[pelvis_idx].linear_velocity.y * (total_mass * 6.0))
         * eff_strength
         * ramp;
     let max_fy = total_mass * gravity_mag * 1.25 * ramp;
     let fy = fy_raw.clamp(0.0, max_fy);
-    pelvis.linear_velocity.y += (fy * dt) * pelvis.inv_mass;
+
+    // Apply the lift to the torso chain by mass instead of routing it all through the pelvis.
+    const TORSO: [BoneId; 5] = [
+        BoneId::Pelvis,
+        BoneId::LowerSpine,
+        BoneId::Chest,
+        BoneId::Neck,
+        BoneId::Head,
+    ];
+    let mut torso_mass = 0.0_f32;
+    for bone in TORSO {
+        torso_mass += bodies[ragdoll.body_indices[bone as usize]].mass;
+    }
+    if torso_mass > 1e-6 {
+        let dv = (fy / torso_mass) * dt;
+        for bone in TORSO {
+            bodies[ragdoll.body_indices[bone as usize]].linear_velocity.y += dv;
+        }
+    } else {
+        bodies[pelvis_idx].linear_velocity.y += (fy * dt) * bodies[pelvis_idx].inv_mass;
+    }
 }
