@@ -245,7 +245,7 @@ fn build_pose_track(
                     (-0.95, 0.10, 1.55, -0.30),
                 ),
                 torso_pitch: 0.82,
-                pelvis_height_frac: 0.30,
+                pelvis_height_frac: 0.36,
                 lift_weight: 0.35,
                 gain_scale: 0.88,
             },
@@ -277,7 +277,7 @@ fn build_pose_track(
                     (-1.05, 0.14, 1.65, -0.35),
                 ),
                 torso_pitch: 0.82,
-                pelvis_height_frac: 0.30,
+                pelvis_height_frac: 0.36,
                 lift_weight: 0.35,
                 gain_scale: 0.90,
             },
@@ -309,7 +309,7 @@ fn build_pose_track(
                     (-1.05, 0.15, 1.65, -0.35),
                 ),
                 torso_pitch: 0.82,
-                pelvis_height_frac: 0.30,
+                pelvis_height_frac: 0.36,
                 lift_weight: 0.35,
                 gain_scale: 0.92,
             },
@@ -365,7 +365,7 @@ fn build_pose_track(
                         (-1.05, 0.15, 1.65, -0.35),
                     ),
                     torso_pitch: 0.82,
-                    pelvis_height_frac: 0.30,
+                    pelvis_height_frac: 0.36,
                     lift_weight: 0.35,
                     gain_scale: 0.90,
                 },
@@ -394,7 +394,7 @@ fn build_pose_track(
         ),
     };
 
-    // Key 3 (t = 0.66): Half-Kneel — lead foot planted ahead, trail knee down behind.
+    // Key 3 (t = 0.66): Deep Forward Half-Kneel / Lunge — chest strongly over lead knee
     let key3 = RecoveryKeyframe {
         t: 0.66,
         joints: build_pose_joints(
@@ -402,16 +402,16 @@ fn build_pose_track(
             k3_left_arm,
             k3_right_arm,
             lead_left,
-            (-1.10, 0.10, 1.55, -0.35),
-            (0.55, 0.10, 2.00, -0.35),
+            (-1.25, 0.10, 1.50, -0.35),
+            (-0.55, 0.10, 1.15, -0.25),
         ),
         torso_pitch: 0.58,
-        pelvis_height_frac: 0.35,
+        pelvis_height_frac: 0.52,
         lift_weight: 0.68,
         gain_scale: 0.94,
     };
 
-    // Key 4 (t = 0.85): Crouch Rise — trail foot swings under the body, legs half-extended.
+    // Key 4 (t = 0.85): Crouch Rise — hands lift for balance, legs half-extended
     let key4 = RecoveryKeyframe {
         t: 0.85,
         joints: build_pose_joints(
@@ -420,10 +420,10 @@ fn build_pose_track(
             k4_right_arm,
             lead_left,
             (-0.45, 0.06, 0.62, -0.20),
-            (-0.10, 0.06, 1.20, -0.25),
+            (-0.42, 0.06, 0.60, -0.18),
         ),
         torso_pitch: 0.22,
-        pelvis_height_frac: 0.70,
+        pelvis_height_frac: 0.78,
         lift_weight: 0.90,
         gain_scale: 0.98,
     };
@@ -668,17 +668,6 @@ pub(super) fn update_recovering_pose(
         );
     }
 
-    // Couple the lift to actual leg extension: with the knees folded the lift is nearly
-    // off, and it only ramps up as the legs straighten. This prevents the torso from
-    // floating up while the character is still sitting on folded legs.
-    let knee_l = joints[ragdoll.joint_indices[JointId::LeftKnee as usize]]
-        .measure_hinge_angle(bodies);
-    let knee_r = joints[ragdoll.joint_indices[JointId::RightKnee as usize]]
-        .measure_hinge_angle(bodies);
-    let avg_knee = (0.5 * (knee_l + knee_r)).clamp(0.0, 2.4);
-    let leg_ext = (1.0 - avg_knee / 2.2).clamp(0.0, 1.0);
-    let lift_assist = sampled.lift_weight * (0.15 + 0.85 * leg_ext);
-
     // Slow, heavy, CoM-gated lift (velocity capped at 0.42 m/s, zero lift while lift_weight == 0).
     // The force is spread over the torso chain so the hips do not lead the rest of the body.
     let target_y = rec_ground_y + sampled.pelvis_height_frac * ragdoll.standing_pelvis_y;
@@ -686,86 +675,12 @@ pub(super) fn update_recovering_pose(
         bodies,
         ragdoll,
         target_y,
-        lift_assist,
+        sampled.lift_weight,
         total_mass,
         gravity_mag,
         rec_strength,
         dt,
     );
-
-    // Leg IK: keep each foot where it is planted while the pelvis rises. The hip-to-foot
-    // distance grows with the lift, so the solver extends the knee/hip instead of letting
-    // the torso float up on folded legs.
-    if phase > 0.45 {
-        let l1 = 0.420 * s_h;
-        let l2 = 0.430 * s_h;
-        let pelvis_rot = bodies[pelvis_idx].orientation;
-        for (foot_bone, hip_jid, knee_jid, ankle_jid) in [
-            (
-                BoneId::LeftFoot,
-                JointId::LeftHip,
-                JointId::LeftKnee,
-                JointId::LeftAnkle,
-            ),
-            (
-                BoneId::RightFoot,
-                JointId::RightHip,
-                JointId::RightKnee,
-                JointId::RightAnkle,
-            ),
-        ] {
-            let hip_world = {
-                let hip = &joints[ragdoll.joint_indices[hip_jid as usize]];
-                bodies[hip.parent].world_point(hip.anchor_parent)
-            };
-            let foot_world = bodies[ragdoll.body_indices[foot_bone as usize]].position;
-            let d = pelvis_rot.conjugate() * (foot_world - hip_world);
-            let z = d.z;
-            let y = d.y;
-            let r = (z * z + y * y)
-                .sqrt()
-                .clamp((l1 - l2).abs() + 1e-3, l1 + l2 - 1e-3);
-            let phi = z.atan2(-y);
-            let beta = ((l1 * l1 + r * r - l2 * l2) / (2.0 * l1 * r))
-                .clamp(-1.0, 1.0)
-                .acos();
-            let h = beta - phi;
-            let k = std::f32::consts::PI
-                - ((l1 * l1 + l2 * l2 - r * r) / (2.0 * l1 * l2))
-                    .clamp(-1.0, 1.0)
-                    .acos();
-            set_target(
-                ragdoll,
-                joints,
-                hip_jid,
-                Quat::from_euler(EulerRot::XYZ, h, 0.0, 0.0),
-            );
-            set_target(ragdoll, joints, knee_jid, Quat::from_rotation_x(k));
-            set_target(
-                ragdoll,
-                joints,
-                ankle_jid,
-                Quat::from_rotation_x(-(h + k)),
-            );
-        }
-    }
-
-    // Plant grounded feet during the rise: preventing them from being pulled upward
-    // forces the pelvis height to come from leg extension rather than a floating torso.
-    if phase > 0.45 {
-        if foot_contacts.0 {
-            let foot = &mut bodies[ragdoll.body_indices[BoneId::LeftFoot as usize]];
-            foot.linear_velocity.x = 0.0;
-            foot.linear_velocity.z = 0.0;
-            foot.linear_velocity.y = foot.linear_velocity.y.min(0.0);
-        }
-        if foot_contacts.1 {
-            let foot = &mut bodies[ragdoll.body_indices[BoneId::RightFoot as usize]];
-            foot.linear_velocity.x = 0.0;
-            foot.linear_velocity.z = 0.0;
-            foot.linear_velocity.y = foot.linear_velocity.y.min(0.0);
-        }
-    }
 
     // Ankle support coordinates for CoM-over-foot shift
     let la_j = &joints[ragdoll.joint_indices[JointId::LeftAnkle as usize]];
@@ -991,5 +906,25 @@ fn apply_recovery_lift(
         * ramp;
     let max_fy = total_mass * gravity_mag * 1.25 * ramp;
     let fy = fy_raw.clamp(0.0, max_fy);
-    bodies[pelvis_idx].linear_velocity.y += (fy * dt) * bodies[pelvis_idx].inv_mass;
+
+    // Apply the lift to the torso chain by mass instead of routing it all through the pelvis.
+    const TORSO: [BoneId; 5] = [
+        BoneId::Pelvis,
+        BoneId::LowerSpine,
+        BoneId::Chest,
+        BoneId::Neck,
+        BoneId::Head,
+    ];
+    let mut torso_mass = 0.0_f32;
+    for bone in TORSO {
+        torso_mass += bodies[ragdoll.body_indices[bone as usize]].mass;
+    }
+    if torso_mass > 1e-6 {
+        let dv = (fy / torso_mass) * dt;
+        for bone in TORSO {
+            bodies[ragdoll.body_indices[bone as usize]].linear_velocity.y += dv;
+        }
+    } else {
+        bodies[pelvis_idx].linear_velocity.y += (fy * dt) * bodies[pelvis_idx].inv_mass;
+    }
 }
