@@ -130,6 +130,7 @@ pub(super) fn advance_recovery_stage(
             ragdoll.balance.recovery_stage = RecoveryStage::RollOrPrep;
             ragdoll.balance.recovery_stage_time = 0.0;
             ragdoll.balance.downed_still_time = 0.0;
+            ragdoll.balance.recovery_foot_captured = false;
             return BehaviorState::Downed;
         }
         return BehaviorState::Recovering;
@@ -147,6 +148,7 @@ pub(super) fn advance_recovery_stage(
         ragdoll.balance.recovery_stage_time = 0.0;
         ragdoll.balance.downed_still_time = 0.0;
         ragdoll.balance.fallen_time = 0.0;
+        ragdoll.balance.recovery_foot_captured = false;
         let upright_and_high = pelvis_rel_y >= 0.68 * ragdoll.standing_pelvis_y
             && chest_up_dot >= 0.65
             && up_dot >= 0.65;
@@ -494,6 +496,8 @@ pub(super) fn update_recovering_pose(
     damp_scale: f32,
     com_pos: Vec3,
     com_vel_xz: Vec3,
+    foot_target_l: Vec3,
+    foot_target_r: Vec3,
     dt: f32,
 ) {
     let phase = ragdoll.balance.recovery_phase.clamp(0.0, 1.0);
@@ -681,6 +685,63 @@ pub(super) fn update_recovering_pose(
         rec_strength,
         dt,
     );
+
+    // Fixed-foot IK: the feet were captured once on the floor, so the IK target does not
+    // chase the moving feet (which caused the branch-flip "swing"). As the pelvis rises,
+    // the hip-to-foot distance grows and the solver extends the knee/hip to keep the feet
+    // planted, giving a leg-driven rise instead of a torso pulled off the ground.
+    if phase > 0.45 && strategy != RecoveryStrategy::HeavyQuadruped {
+        let l1 = 0.420 * s_h;
+        let l2 = 0.430 * s_h;
+        let pelvis_rot = bodies[pelvis_idx].orientation;
+        for (target, hip_jid, knee_jid, ankle_jid) in [
+            (
+                foot_target_l,
+                JointId::LeftHip,
+                JointId::LeftKnee,
+                JointId::LeftAnkle,
+            ),
+            (
+                foot_target_r,
+                JointId::RightHip,
+                JointId::RightKnee,
+                JointId::RightAnkle,
+            ),
+        ] {
+            let hip_world = {
+                let hip = &joints[ragdoll.joint_indices[hip_jid as usize]];
+                bodies[hip.parent].world_point(hip.anchor_parent)
+            };
+            let d = pelvis_rot.conjugate() * (target - hip_world);
+            let z = d.z;
+            let y = d.y;
+            let r = (z * z + y * y)
+                .sqrt()
+                .clamp((l1 - l2).abs() + 1e-3, l1 + l2 - 1e-3);
+            let phi = z.atan2(-y);
+            let beta = ((l1 * l1 + r * r - l2 * l2) / (2.0 * l1 * r))
+                .clamp(-1.0, 1.0)
+                .acos();
+            let h = beta - phi;
+            let k = std::f32::consts::PI
+                - ((l1 * l1 + l2 * l2 - r * r) / (2.0 * l1 * l2))
+                    .clamp(-1.0, 1.0)
+                    .acos();
+            set_target(
+                ragdoll,
+                joints,
+                hip_jid,
+                Quat::from_euler(EulerRot::XYZ, h, 0.0, 0.0),
+            );
+            set_target(ragdoll, joints, knee_jid, Quat::from_rotation_x(k));
+            set_target(
+                ragdoll,
+                joints,
+                ankle_jid,
+                Quat::from_rotation_x(-(h + k)),
+            );
+        }
+    }
 
     // Ankle support coordinates for CoM-over-foot shift
     let la_j = &joints[ragdoll.joint_indices[JointId::LeftAnkle as usize]];

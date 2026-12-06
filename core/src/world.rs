@@ -1542,6 +1542,7 @@ impl ArsaWorld {
                 ragdoll.balance.recovery_phase = 0.0;
                 ragdoll.balance.recovery_stage = RecoveryStage::RollOrPrep;
                 ragdoll.balance.recovery_stage_time = 0.0;
+                ragdoll.balance.recovery_foot_captured = false;
             }
         }
     }

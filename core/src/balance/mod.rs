@@ -67,6 +67,9 @@ pub struct BalanceState {
     pub recovery_stage_time: f32,
     pub recovery_lead_left: bool,
     pub recovery_start_poses: [Quat; 16],
+    pub recovery_foot_l: Vec3,
+    pub recovery_foot_r: Vec3,
+    pub recovery_foot_captured: bool,
     pub step_active: bool,
     pub swing_left: bool,
     pub step_phase: f32,
@@ -100,6 +103,9 @@ impl Default for BalanceState {
             recovery_stage_time: 0.0,
             recovery_lead_left: true,
             recovery_start_poses: [Quat::IDENTITY; 16],
+            recovery_foot_l: Vec3::ZERO,
+            recovery_foot_r: Vec3::ZERO,
+            recovery_foot_captured: false,
             step_active: false,
             swing_left: false,
             step_phase: 0.0,
@@ -326,6 +332,7 @@ pub fn update_ragdoll_balance(
             ragdoll.balance.recovery_stage = RecoveryStage::RollOrPrep;
             ragdoll.balance.recovery_stage_time = 0.0;
             ragdoll.balance.downed_still_time = 0.0;
+            ragdoll.balance.recovery_foot_captured = false;
             BehaviorState::Falling
         } else {
             recovery::advance_recovery_stage(
@@ -378,6 +385,7 @@ pub fn update_ragdoll_balance(
                 ragdoll.balance.recovery_stage_time = 0.0;
                 ragdoll.balance.recovery_phase = 0.0;
                 ragdoll.balance.recovery_prone = chest_fwd_y < 0.0;
+                ragdoll.balance.recovery_foot_captured = false;
                 BehaviorState::Recovering
             } else {
                 BehaviorState::Downed
@@ -1422,6 +1430,22 @@ pub fn update_ragdoll_balance(
         }
         BehaviorState::Recovering => {
             ragdoll.balance.step_active = false;
+            if !ragdoll.balance.recovery_foot_captured
+                && ragdoll.balance.recovery_phase > 0.40
+            {
+                // The IK solves for the ankle (the end of the leg chain), so target the
+                // ankle height, not the foot-box centre.
+                let ankle_y = foot_ground_y + 0.070 * s_h;
+                // Plant the feet under their hips rather than where they happened to lie:
+                // a get-up brings the feet under the body, then extends the legs.
+                let lh = &joints[ragdoll.joint_indices[JointId::LeftHip as usize]];
+                let rh = &joints[ragdoll.joint_indices[JointId::RightHip as usize]];
+                let lh_world = bodies[lh.parent].world_point(lh.anchor_parent);
+                let rh_world = bodies[rh.parent].world_point(rh.anchor_parent);
+                ragdoll.balance.recovery_foot_l = Vec3::new(lh_world.x, ankle_y, lh_world.z);
+                ragdoll.balance.recovery_foot_r = Vec3::new(rh_world.x, ankle_y, rh_world.z);
+                ragdoll.balance.recovery_foot_captured = true;
+            }
             recovery::update_recovering_pose(
                 ragdoll,
                 bodies,
@@ -1437,6 +1461,8 @@ pub fn update_ragdoll_balance(
                 damp_scale,
                 com_pos,
                 com_vel_xz,
+                ragdoll.balance.recovery_foot_l,
+                ragdoll.balance.recovery_foot_r,
                 dt,
             );
         }
