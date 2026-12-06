@@ -1432,18 +1432,42 @@ pub fn update_ragdoll_balance(
             ragdoll.balance.step_active = false;
             if !ragdoll.balance.recovery_foot_captured
                 && ragdoll.balance.recovery_phase > 0.40
+                && (pelvis_rel_y > 0.28 * ragdoll.standing_pelvis_y
+                    || ragdoll.balance.recovery_phase > 0.52)
             {
-                // The IK solves for the ankle (the end of the leg chain), so target the
-                // ankle height, not the foot-box centre.
-                let ankle_y = foot_ground_y + 0.070 * s_h;
-                // Plant the feet under their hips rather than where they happened to lie:
-                // a get-up brings the feet under the body, then extends the legs.
+                // The IK solves for the ankle (the end of the leg chain), so bias target height
+                // slightly below rest ankle height so PD motors press the foot firmly into contact.
+                let ankle_y = foot_ground_y + 0.025 * s_h;
+                // Plant the feet under their hips (with a slight lead/trail stagger along
+                // horizontal facing) rather than where they happened to lie.
+                let chest_fwd_xz = {
+                    let v = bodies[chest_idx].orientation * Vec3::Z;
+                    Vec3::new(v.x, 0.0, v.z)
+                };
+                let pelvis_fwd_xz = {
+                    let v = bodies[pelvis_idx].orientation * Vec3::Z;
+                    Vec3::new(v.x, 0.0, v.z)
+                };
+                let fwd_xz = if chest_fwd_xz.length_squared() > 0.12 {
+                    chest_fwd_xz.normalize()
+                } else if pelvis_fwd_xz.length_squared() > 0.12 {
+                    pelvis_fwd_xz.normalize()
+                } else {
+                    Vec3::ZERO
+                };
+                let (l_off, r_off) = if ragdoll.balance.recovery_lead_left {
+                    (0.16 * s_h * fwd_xz, -0.04 * s_h * fwd_xz)
+                } else {
+                    (-0.04 * s_h * fwd_xz, 0.16 * s_h * fwd_xz)
+                };
                 let lh = &joints[ragdoll.joint_indices[JointId::LeftHip as usize]];
                 let rh = &joints[ragdoll.joint_indices[JointId::RightHip as usize]];
                 let lh_world = bodies[lh.parent].world_point(lh.anchor_parent);
                 let rh_world = bodies[rh.parent].world_point(rh.anchor_parent);
-                ragdoll.balance.recovery_foot_l = Vec3::new(lh_world.x, ankle_y, lh_world.z);
-                ragdoll.balance.recovery_foot_r = Vec3::new(rh_world.x, ankle_y, rh_world.z);
+                ragdoll.balance.recovery_foot_l =
+                    Vec3::new(lh_world.x + l_off.x, ankle_y, lh_world.z + l_off.z);
+                ragdoll.balance.recovery_foot_r =
+                    Vec3::new(rh_world.x + r_off.x, ankle_y, rh_world.z + r_off.z);
                 ragdoll.balance.recovery_foot_captured = true;
             }
             recovery::update_recovering_pose(

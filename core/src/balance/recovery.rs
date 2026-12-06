@@ -256,31 +256,31 @@ fn build_pose_track(
             RecoveryKeyframe {
                 t: 0.22,
                 joints: build_pose_joints(
-                    (-0.20, -0.25, 0.0, -0.20, -0.35),
-                    ((-1.05, 0.0, 0.30), -1.35),
-                    ((-1.05, 0.0, -0.30), -1.35),
+                    (-0.15, -0.20, 0.0, -0.20, -0.30),
+                    ((-1.10, 0.0, 0.28), -1.15),
+                    ((-1.10, 0.0, -0.28), -1.15),
                     lead_left,
-                    (-1.35, 0.08, 1.75, -0.35),
-                    (-0.65, 0.08, 1.10, -0.25),
+                    (-0.20, 0.10, 0.20, -0.20),
+                    (-0.15, 0.10, 0.15, -0.20),
                 ),
-                torso_pitch: 0.50,
-                pelvis_height_frac: 0.22,
+                torso_pitch: 0.90,
+                pelvis_height_frac: 0.24,
                 lift_weight: 0.0,
-                gain_scale: 0.76,
+                gain_scale: 0.78,
             },
             RecoveryKeyframe {
                 t: 0.44,
                 joints: build_pose_joints(
                     (0.15, 0.15, 0.0, -0.20, -0.25),
-                    ((-1.05, 0.0, 0.30), -0.35),
-                    ((-1.05, 0.0, -0.30), -0.35),
+                    ((-1.05, 0.0, 0.28), -0.35),
+                    ((-1.05, 0.0, -0.28), -0.35),
                     lead_left,
-                    (-1.20, 0.14, 1.65, -0.35),
-                    (-1.05, 0.14, 1.65, -0.35),
+                    (-1.15, 0.16, 1.35, -0.25),
+                    (-0.55, 0.10, 0.20, -0.25),
                 ),
-                torso_pitch: 0.82,
-                pelvis_height_frac: 0.36,
-                lift_weight: 0.35,
+                torso_pitch: 0.65,
+                pelvis_height_frac: 0.34,
+                lift_weight: 0.22,
                 gain_scale: 0.90,
             },
         ),
@@ -672,14 +672,33 @@ pub(super) fn update_recovering_pose(
         );
     }
 
-    // Slow, heavy, CoM-gated lift (velocity capped at 0.42 m/s, zero lift while lift_weight == 0).
+    // Slow, heavy, contact-gated lift (velocity capped at 0.42 m/s, zero lift while lift_weight == 0).
     // The force is spread over the torso chain so the hips do not lead the rest of the body.
+    // Once past early push-up/quadruped prep (phase >= 0.48), gate lift by foot grounding so the
+    // character cannot levitate into mid-air with feet tucked behind.
+    let lf_y = bodies[ragdoll.body_indices[BoneId::LeftFoot as usize]]
+        .position
+        .y;
+    let rf_y = bodies[ragdoll.body_indices[BoneId::RightFoot as usize]]
+        .position
+        .y;
+    let foot_hy = 0.035 * s_h;
+    let min_foot_clear = (lf_y - foot_hy - foot_ground_y)
+        .min(rf_y - foot_hy - foot_ground_y)
+        .max(0.0);
+    let lift_support_gate = if phase < 0.36 {
+        1.0
+    } else {
+        let gate_w = smoothstep((phase - 0.36) / 0.12);
+        let foot_support = 1.0 - smoothstep((min_foot_clear - 0.04 * s_h) / (0.04 * s_h));
+        1.0 - gate_w * (1.0 - foot_support)
+    };
     let target_y = rec_ground_y + sampled.pelvis_height_frac * ragdoll.standing_pelvis_y;
     apply_recovery_lift(
         bodies,
         ragdoll,
         target_y,
-        sampled.lift_weight,
+        sampled.lift_weight * lift_support_gate,
         total_mass,
         gravity_mag,
         rec_strength,
@@ -690,10 +709,17 @@ pub(super) fn update_recovering_pose(
     // chase the moving feet (which caused the branch-flip "swing"). As the pelvis rises,
     // the hip-to-foot distance grows and the solver extends the knee/hip to keep the feet
     // planted, giving a leg-driven rise instead of a torso pulled off the ground.
-    if phase > 0.45 && strategy != RecoveryStrategy::HeavyQuadruped {
+    let pelvis_rot = bodies[pelvis_idx].orientation;
+    if phase > 0.45
+        && strategy != RecoveryStrategy::HeavyQuadruped
+        && (pelvis_rot * Vec3::Y).y > 0.30
+    {
         let l1 = 0.420 * s_h;
         let l2 = 0.430 * s_h;
-        let pelvis_rot = bodies[pelvis_idx].orientation;
+        let ik_blend = smoothstep((phase - 0.45) / 0.12);
+        let pelvis_fwd_v = pelvis_rot * Vec3::Z;
+        let pelvis_up_v = pelvis_rot * Vec3::Y;
+        let pelvis_pitch = (-pelvis_fwd_v.y).atan2(pelvis_up_v.y.max(0.01));
         for (target, hip_jid, knee_jid, ankle_jid) in [
             (
                 foot_target_l,
@@ -713,33 +739,23 @@ pub(super) fn update_recovering_pose(
                 bodies[hip.parent].world_point(hip.anchor_parent)
             };
             let d = pelvis_rot.conjugate() * (target - hip_world);
-            let z = d.z;
-            let y = d.y;
-            let r = (z * z + y * y)
-                .sqrt()
-                .clamp((l1 - l2).abs() + 1e-3, l1 + l2 - 1e-3);
-            let phi = z.atan2(-y);
-            let beta = ((l1 * l1 + r * r - l2 * l2) / (2.0 * l1 * r))
-                .clamp(-1.0, 1.0)
-                .acos();
-            let h = beta - phi;
-            let k = std::f32::consts::PI
-                - ((l1 * l1 + l2 * l2 - r * r) / (2.0 * l1 * l2))
-                    .clamp(-1.0, 1.0)
-                    .acos();
-            set_target(
-                ragdoll,
-                joints,
-                hip_jid,
-                Quat::from_euler(EulerRot::XYZ, h, 0.0, 0.0),
-            );
-            set_target(ragdoll, joints, knee_jid, Quat::from_rotation_x(k));
-            set_target(
-                ragdoll,
-                joints,
-                ankle_jid,
-                Quat::from_rotation_x(-(h + k)),
-            );
+            let (h, k, a_local) = solve_leg_ik_2link(d, l1, l2);
+            let a = (a_local - pelvis_pitch).clamp(-1.20, 0.80);
+            let hip_q = sampled.joints[hip_jid as usize]
+                .normalize()
+                .slerp(Quat::from_euler(EulerRot::XYZ, h, 0.0, 0.0), ik_blend)
+                .normalize();
+            let knee_q = sampled.joints[knee_jid as usize]
+                .normalize()
+                .slerp(Quat::from_rotation_x(k), ik_blend)
+                .normalize();
+            let ankle_q = sampled.joints[ankle_jid as usize]
+                .normalize()
+                .slerp(Quat::from_rotation_x(a), ik_blend)
+                .normalize();
+            set_target(ragdoll, joints, hip_jid, hip_q);
+            set_target(ragdoll, joints, knee_jid, knee_q);
+            set_target(ragdoll, joints, ankle_jid, ankle_q);
         }
     }
 
@@ -753,10 +769,10 @@ pub(super) fn update_recovering_pose(
         foot_ground_y,
         0.5 * (la_pos.z + ra_pos.z),
     );
-    let lead_ankle_xz = if lead_left {
-        Vec3::new(la_pos.x, foot_ground_y, la_pos.z)
+    let lead_grounded = if lead_left {
+        foot_contacts.0
     } else {
-        Vec3::new(ra_pos.x, foot_ground_y, ra_pos.z)
+        foot_contacts.1
     };
     let support_center = match foot_contacts {
         (true, true) => mid_ankles_xz,
@@ -764,19 +780,28 @@ pub(super) fn update_recovering_pose(
         (false, true) => Vec3::new(ra_pos.x, foot_ground_y, ra_pos.z),
         (false, false) => mid_ankles_xz,
     };
+    let pull_target_xz = if lead_grounded {
+        if lead_left {
+            Vec3::new(la_pos.x, foot_ground_y, la_pos.z)
+        } else {
+            Vec3::new(ra_pos.x, foot_ground_y, ra_pos.z)
+        }
+    } else {
+        support_center
+    };
 
-    // Pull Pelvis horizontally forward toward lead_ankle_xz during t = 0.35..0.85
+    // Pull Pelvis horizontally forward toward grounded support ankle during t = 0.35..0.85
     // so hips genuinely shift over the planted foot BEFORE straightening the legs.
-    if (0.35..=0.85).contains(&phase) {
+    if grounded_count > 0 && (0.35..=0.85).contains(&phase) {
         let ramp_in = smoothstep((phase - 0.35) / 0.12);
         let ramp_out = 1.0 - smoothstep((phase - 0.72) / 0.13);
         let pull_weight = ramp_in * ramp_out;
         let pelvis = &mut bodies[pelvis_idx];
         let pelvis_vel_xz = Vec3::new(pelvis.linear_velocity.x, 0.0, pelvis.linear_velocity.z);
         let horiz_err = Vec3::new(
-            lead_ankle_xz.x - pelvis.position.x,
+            pull_target_xz.x - pelvis.position.x,
             0.0,
-            lead_ankle_xz.z - pelvis.position.z,
+            pull_target_xz.z - pelvis.position.z,
         );
         let mut f_pull = (horiz_err * (total_mass * 9.5) - pelvis_vel_xz * (total_mass * 5.0))
             * rec_strength
@@ -789,8 +814,8 @@ pub(super) fn update_recovering_pose(
         pelvis.linear_velocity += f_pull * (dt * pelvis.inv_mass);
     }
 
-    // Center CoM over support polygon once lifting / grounded
-    if phase > 0.44 || grounded_count > 0 {
+    // Center CoM over support polygon only when at least one foot is grounded
+    if grounded_count > 0 {
         let com_weight = smoothstep((phase - 0.22) / 0.30);
         if com_weight > 1e-3 {
             let (gain, max_accel) = if phase < 0.75 {
@@ -987,5 +1012,63 @@ fn apply_recovery_lift(
         }
     } else {
         bodies[pelvis_idx].linear_velocity.y += (fy * dt) * bodies[pelvis_idx].inv_mass;
+    }
+}
+
+/// Solves 2-link sagittal-plane leg IK in pelvis-local space (`+Z` forward, `+Y` up, leg resting
+/// along `-Y`) with anatomical backward-flexing knee (`k >= 0`). Returns `(hip_x, knee_x, ankle_x)`.
+fn solve_leg_ik_2link(d: Vec3, l1: f32, l2: f32) -> (f32, f32, f32) {
+    let r = (d.z * d.z + d.y * d.y)
+        .sqrt()
+        .clamp((l1 - l2).abs() + 1e-3, l1 + l2 - 1e-3);
+    let phi = d.z.atan2(-d.y);
+    let beta = ((l1 * l1 + r * r - l2 * l2) / (2.0 * l1 * r))
+        .clamp(-1.0, 1.0)
+        .acos();
+    let h = (-phi - beta).clamp(-2.15, 0.75);
+    let k = (std::f32::consts::PI
+        - ((l1 * l1 + l2 * l2 - r * r) / (2.0 * l1 * l2))
+            .clamp(-1.0, 1.0)
+            .acos())
+    .clamp(0.0, 2.35);
+    let a = (-(h + k)).clamp(-0.80, 0.80);
+    (h, k, a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fk_leg(h: f32, k: f32, l1: f32, l2: f32) -> (Vec3, Vec3) {
+        let knee = Quat::from_rotation_x(h) * Vec3::new(0.0, -l1, 0.0);
+        let ankle = knee + Quat::from_rotation_x(h + k) * Vec3::new(0.0, -l2, 0.0);
+        (knee, ankle)
+    }
+
+    #[test]
+    fn solve_leg_ik_2link_places_ankle_at_target_with_knee_forward() {
+        let l1 = 0.42;
+        let l2 = 0.43;
+        for target in [
+            Vec3::new(0.0, -0.55, 0.0),
+            Vec3::new(0.0, -0.55, 0.20),
+            Vec3::new(0.0, -0.55, -0.15),
+        ] {
+            let (h, k, a) = solve_leg_ik_2link(target, l1, l2);
+            let (knee, ankle) = fk_leg(h, k, l1, l2);
+            assert!(
+                (ankle - target).length() < 1e-3,
+                "ankle {ankle:?} did not match target {target:?} (h={h:.3}, k={k:.3})"
+            );
+            assert!(
+                knee.z > 0.0,
+                "knee should bend forward (+Z) for target {target:?}, got knee={knee:?}"
+            );
+            assert!((0.0..=2.35).contains(&k), "knee angle out of range: {k}");
+            assert!(
+                (-0.80..=0.80).contains(&a),
+                "ankle angle out of range: {a}"
+            );
+        }
     }
 }
